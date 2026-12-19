@@ -2708,8 +2708,23 @@ def kernel_configuration(device, mode, descriptors):
     return (columns, width, warps, hopper, centered, tma, tma and dimension in (64, 128))
 
 
+_FULL_WIDTH_DQ_256 = (64, 256, 8, False, True, False, False)
+
+
 def backward_query_configuration(device, causal, masked, descriptors):
     configuration = kernel_configuration(device, "q", descriptors)
+    if (
+        masked
+        and descriptors[3][0] == torch.int32
+        and descriptors[0][0] == torch.bfloat16
+        and descriptors[0][1][:2] == (1, 16)
+        and descriptors[1][1][1] == 2
+        and descriptors[0][1][-1] == 256
+        and torch.cuda.get_device_capability(device) in ((8, 0), (8, 6), (8, 9), (10, 0), (10, 3), (12, 0), (12, 1))
+        and _aligned_tiles(descriptors)
+    ):
+        # Share QK and dP across both halves of Qwen4's indexed dQ.
+        return _FULL_WIDTH_DQ_256
     if (
         torch.cuda.get_device_capability(device) == (12, 1)
         and not masked
@@ -2721,7 +2736,7 @@ def backward_query_configuration(device, causal, masked, descriptors):
     ):
         # One full-width dQ owner shares QK/dP across all 256 features.
         # Four column warps keep its Q/dO/K/V staging within 96 KiB.
-        return 64, 256, 8, False, True, False, False
+        return _FULL_WIDTH_DQ_256
     if (
         torch.cuda.get_device_capability(device) == (8, 9)
         and not masked
@@ -2730,7 +2745,7 @@ def backward_query_configuration(device, causal, masked, descriptors):
         and configuration == (32, 128, 4, False, True, False, False)
         and _aligned_tiles(descriptors)
     ):
-        return 64, 256, 8, False, True, False, False
+        return _FULL_WIDTH_DQ_256
     if (
         torch.cuda.get_device_capability(device) == (8, 9)
         and not masked
@@ -2756,7 +2771,7 @@ def backward_query_configuration(device, causal, masked, descriptors):
         and descriptors[0][1][-1] == 256
         and _aligned_tiles(descriptors)
     ):
-        return 64, 256, 8, False, True, False, False
+        return _FULL_WIDTH_DQ_256
     # Share QK/dP across the full output width instead of recomputing them per slice.
     if (
         torch.cuda.get_device_capability(device) == (12, 0)
@@ -2766,7 +2781,7 @@ def backward_query_configuration(device, causal, masked, descriptors):
         and configuration == (32, 128, 4, False, True, False, False)
         and _aligned_tiles(descriptors)
     ):
-        return 64, 256, 8, False, True, False, False
+        return _FULL_WIDTH_DQ_256
     return configuration
 
 
@@ -2839,6 +2854,8 @@ def compile_kernel(device, mode, causal, masked, descriptors):
 def backward_options(device, causal, masked, descriptors, q_configuration, kv_configuration):
     # These options are part of the Python compilation cache key. Keep shape-dependent
     # choices within the same runtime sequence/stride classes used by native.cpp.
+    if masked and descriptors[3][0] == torch.int32 and q_configuration == _FULL_WIDTH_DQ_256:
+        return 4, False
     if (
         torch.cuda.get_device_capability(device) not in ((8, 6), (8, 9), (12, 0), (12, 1))
         or masked
@@ -2846,7 +2863,7 @@ def backward_options(device, causal, masked, descriptors, q_configuration, kv_co
     ):
         return 1, False
     dimension = descriptors[0][1][-1]
-    column_warps = 4 if dimension == 256 and q_configuration == (64, 256, 8, False, True, False, False) else 1
+    column_warps = 4 if dimension == 256 and q_configuration == _FULL_WIDTH_DQ_256 else 1
     if (
         torch.cuda.get_device_capability(device) == (12, 0)
         and causal

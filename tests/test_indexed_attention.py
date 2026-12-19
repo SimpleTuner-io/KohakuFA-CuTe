@@ -84,11 +84,16 @@ class IndexedCudaTests(unittest.TestCase):
         from benchmarks.reference import fp64_reference, rounded_reference
 
         torch.manual_seed(224)
-        for dtype, scale in ((torch.bfloat16, None), (torch.float16, -0.125), (torch.float16, 0.0)):
-            with self.subTest(dtype=dtype, scale=scale):
-                args, mask = _case(67, 579, device="cuda")
+        for batch, dtype, scale in (
+            (1, torch.bfloat16, None),
+            (2, torch.bfloat16, None),
+            (2, torch.float16, -0.125),
+            (2, torch.float16, 0.0),
+        ):
+            with self.subTest(batch=batch, dtype=dtype, scale=scale):
+                args, mask = _case(67, 579, device="cuda", batch=batch)
                 inputs = [
-                    torch.randn(2, seq, heads, 256, dtype=dtype, device="cuda").transpose(1, 2).requires_grad_()
+                    torch.randn(batch, seq, heads, 256, dtype=dtype, device="cuda").transpose(1, 2).requires_grad_()
                     for seq, heads in ((67, 16), (579, 2), (579, 2))
                 ]
                 output = indexed_attention(*inputs, *args, scale=scale)

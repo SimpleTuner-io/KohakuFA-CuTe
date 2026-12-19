@@ -39,9 +39,9 @@ unsupported by CuTe. Strict APIs propagate validation, build, and kernel errors.
 
 ## Indexed attention
 
-**GPU coverage.** Only H100 NVL has been tested for this Qwen4 path.
-Qualification is pending on B200, B300, GB10, RTX 5090, RTX 4090, RTX 3090
-and A100. The device list for ordinary attention describes a separate API.
+The indexed path has been tested on A100 SXM4, H100 NVL, B200, B300, GB10
+and GeForce RTX 3090, 4090 and 5090. See the [measurements and tested
+layouts](../results/indexed-attention.md) for timing and accuracy limits.
 
 ```python
 from kohakufa_cute import indexed_attention

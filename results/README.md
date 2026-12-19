@@ -1,5 +1,6 @@
 # Performance results
 
+For Qwen4, see [indexed attention measurements](indexed-attention.md).
 For the separate 2D operator, see [neighborhood evidence](neighborhood/README.md)
 and the [current neighborhood guide](../docs/neighborhood/README.md).
 

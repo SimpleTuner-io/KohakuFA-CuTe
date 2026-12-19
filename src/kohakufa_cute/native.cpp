@@ -1,3 +1,10 @@
+// ATen/dlpack.h uses the same include guard as TVM FFI's DLPack header.
+// Include TVM FFI's version first so its required enums are available.
+#include <dlpack/dlpack.h>
+#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/extra/c_env_api.h>
+#include <tvm/ffi/function.h>
+
 #include <ATen/Context.h>
 #include <ATen/DLConvertor.h>
 #include <ATen/ops/scaled_dot_product_attention.h>
@@ -8,9 +15,6 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/extension.h>
 #include <pybind11/stl.h>
-#include <tvm/ffi/container/tensor.h>
-#include <tvm/ffi/extra/c_env_api.h>
-#include <tvm/ffi/function.h>
 
 #include <array>
 #include <cmath>

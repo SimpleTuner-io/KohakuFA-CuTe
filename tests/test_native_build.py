@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,12 @@ import kohakufa_cute
 
 
 class NativeBuildTests(unittest.TestCase):
+    def test_tvm_dlpack_precedes_torch_headers(self):
+        source = Path(kohakufa_cute.__file__).with_name("native.cpp")
+        headers = re.findall(r'^\s*#include\s+[<"]([^>"]+)[>"]', source.read_text(), re.MULTILINE)
+        first_torch = next(i for i, header in enumerate(headers) if header.startswith(("ATen/", "c10/", "torch/")))
+        self.assertIn("dlpack/dlpack.h", headers[:first_torch])
+
     def test_changed_source_with_preserved_mtime_cannot_reuse_old_binary(self):
         source = Path(kohakufa_cute.__file__).with_name("native.py")
         spec = importlib.util.spec_from_file_location("kohakufa_cute._build_probe", source)

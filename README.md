@@ -41,6 +41,7 @@ out = automatic_scaled_dot_product_attention(q, k, v, is_causal=True)
 | API | Behavior |
 | --- | --- |
 | `attention(...)` | Strict CuTe, implicit GQA, optional key centering |
+| [`indexed_attention(...)`](docs/api.md#indexed-attention) | Qwen4 group selection, implicit GQA and packed visibility |
 | `scaled_dot_product_attention(...)` | Strict CuTe with SDPA arguments |
 | `automatic_scaled_dot_product_attention(...)` | CuTe for supported calls; native SDPA otherwise |
 | `neighborhood_attention(...)` | Explicit experimental 2D/3D shifted-window attention, D64 |

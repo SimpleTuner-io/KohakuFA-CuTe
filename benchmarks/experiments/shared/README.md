@@ -11,5 +11,6 @@ Joint backward probes and captured application work. [Retained controls](../resu
 | --- | --- | --- |
 | [clef_forward](clef_forward.py) | CLI; `make_record` | Capture and compare real text-only Clef attention and model forwards. |
 | [experimental_joint_backward](experimental_joint_backward.py) | Imported helper / snapshot | Experimental centered prepass and key-owned joint backward for SM89. |
+| [indexed_backward](indexed_backward.py) | CLI | Compare sliced and full-width dQ for [Qwen4 indexed attention](../../../results/indexed-attention.md). |
 | [probe_joint_backward](probe_joint_backward.py) | CLI | Compare the experimental centered joint backward on a qualified RTX 4090. |
 | [warp_inference](warp_inference.py) | CLI | Compare explicit warp inference with the unchanged training entry under NoGrad. |

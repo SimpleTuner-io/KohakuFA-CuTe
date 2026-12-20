@@ -37,6 +37,40 @@ centering is described in [precision](precision.md#optional-key-centering).
 Dropout, additive masks, FP32 inputs, and packed variable-length inputs are
 unsupported by CuTe. Strict APIs propagate validation, build, and kernel errors.
 
+## Indexed attention
+
+The indexed path has been tested on A100 SXM4, H100 NVL, B200, B300, GB10
+and GeForce RTX 3090, 4090 and 5090. See the [measurements and tested
+layouts](../results/indexed-attention.md) for timing and accuracy limits.
+
+```python
+from kohakufa_cute import indexed_attention
+
+out = indexed_attention(q, k, v, groups, counts, positions, group_size=4, scale=None)
+```
+
+For Qwen4 training, pass a query tile of length Q and a K/V prefix of length K.
+The strict CuTe input and precision rules apply. Supply three int32 or int64
+tensors on the same GPU, shared across all query heads.
+
+- `groups[B,Q,T]` contains selected complete groups, numbered from zero among
+  valid tokens. Use -1 for unused slots. The caller performs top-k selection.
+- `counts[B,Q]` gives the number of valid tokens up to and including each
+  query. Set padded queries to zero. The unfinished group at the end of each
+  prefix is visible in addition to the selected groups.
+- `positions[B,K]` maps zero-based valid-token ranks to physical key positions
+  in ascending order. A wider map can be shared across query tiles.
+
+For example, valid keys at positions 0, 2, 3, 5 and 6 with group size 2,
+count 5 and selected group 1 expose positions 3, 5 and 6. Supported group
+sizes are 1, 2, 4 and 8. Use 4 for Qwen4.
+
+The packer writes one bit per physical key directly from the selected groups.
+Forward and backward share the resulting `B × Q × ceil(K / 32)` int32 words
+and the 64 × 64 block classification. Empty blocks skip computation. A block
+with even one visible token still incurs attention work, so cost depends on
+the distribution of selected keys. Tiling Q bounds storage for long prefixes.
+
 ## Automatic selection
 
 `automatic_scaled_dot_product_attention` takes the SDPA arguments above. It uses

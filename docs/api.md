@@ -157,3 +157,33 @@ input contract, asymmetric backward visibility, usage and current evidence.
 documents the corrected dQ+dK method now enabled by default on every device.
 The [H100 schedule](neighborhood/reports/tuning.md#default-dispatch) is bounded
 by device and workload and preserves the default precision contract.
+
+## Qwen4 frozen MoE on Hopper
+
+```python
+from kohakufa_cute.qwen4_moe import qwen4_moe, supports_qwen4_moe
+
+args = hidden_states, top_k_index, top_k_weights, experts.gate_up_proj, experts.down_proj
+if supports_qwen4_moe(*args):
+    output = qwen4_moe(*args)
+```
+
+This operation targets the routed experts of Qwen4-35B-A3B. It takes exactly
+8192 local tokens of width 2048 in BF16 or FP32. Each token has eight integer
+expert IDs in the range 0–255 and eight BF16 weights. Use contiguous tensors
+on one SM90 device. The frozen BF16 parameters retain their original layouts
+`[256, 1024, 2048]` and `[256, 2048, 512]`. Expert parallelism and sentinel
+IDs are unsupported. Call the predicate before selecting this specialized
+operation. It checks metadata and the toolchain. The router must supply valid IDs.
+
+The gate/up kernel gathers rows directly and rounds the projections and SiLU
+to BF16. The down projection accumulates in FP32 using WGMMA and overlaps TMA
+loads and stores across tiles. The weighted sum returns the hidden-state dtype.
+Autograd differentiates hidden states and routing weights with PyTorch grouped
+matrix products. It saves the gate and up values for hidden-state gradients
+and the projected rows for routing gradients.
+
+Install the CUDA extra and a matching CUDA toolkit with NVCC. The first call
+builds the SM90a extension. Warm it up before CUDA graph capture. The H100 tests
+use PyTorch 2.15, CUDA 13.2 and Triton 3.9. Run
+`python -m unittest -v tests.test_qwen4_moe` to check the local installation.

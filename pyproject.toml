@@ -42,7 +42,7 @@ Integration = "https://github.com/bghira/SimpleTuner/pull/3256"
 where = ["src"]
 
 [tool.setuptools.package-data]
-kohakufa_cute = ["native.cpp", "py.typed"]
+kohakufa_cute = ["native.cpp", "qwen4_down.cu", "py.typed"]
 
 [tool.black]
 line-length = 125

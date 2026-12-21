@@ -551,6 +551,19 @@ class Attention:
                     shared[row, d] = value.to(source.element_type)
 
     @cute.jit
+    def store_kv(self, result, destination, shared, batch, head, start, offset, thread, tid, scale):
+        if cutlass.const_expr(destination.element_type is cutlass.Float32):
+            # Each CTA owns its output coordinates. Context parallelism sums
+            # unscaled partials across ranks before the one low-precision cast.
+            coordinates = thread.partition_C(cute.make_identity_tensor((self.rows, self.product_width)))
+            for i in cutlass.range_constexpr(cute.size(coordinates)):
+                row, dim = coordinates[i]
+                if start + row < destination.shape[2] and offset + dim < destination.shape[3]:
+                    destination[batch, head, start + row, offset + dim] = result[i]
+        else:
+            self.store_result(result, destination, shared, batch, head, start, offset, thread, tid, scale)
+
+    @cute.jit
     def store_result(self, result, destination, shared, batch, head, start, offset, thread, tid, scale):
         copy_threads = 128 if self.grid_rows > self.rows else 32 * self.warps
         copy_tid = tid % copy_threads
@@ -2361,13 +2374,13 @@ class Attention:
                         accum[component] += accum_key_low[component] * cutlass.Float32(0.0009765625)
                     else:
                         accum[component] += accum_key_low[component]
-            self.store_result(accum, dk, left, batch, kvhead, start, offset, thread, tid, scale)
+            self.store_kv(accum, dk, left, batch, kvhead, start, offset, thread, tid, scale)
             if cutlass.const_expr(self.compensated_values):
                 if cutlass.const_expr(self.scaled_value_residual and q.element_type == cutlass.Float16):
                     accv.store(accv.load() + accv_low.load() * cutlass.Float32(0.000000059604644775390625))
                 else:
                     accv.store(accv.load() + accv_low.load())
-            self.store_result(accv, dv, left, batch, kvhead, start, offset, thread, tid, cutlass.Float32(1.0))
+            self.store_kv(accv, dv, left, batch, kvhead, start, offset, thread, tid, cutlass.Float32(1.0))
         if cutlass.const_expr(self.tcgen):
             cute.arch.sync_threads()
             tmem.free(tmem_pointer)

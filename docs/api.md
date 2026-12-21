@@ -7,7 +7,7 @@ from kohakufa_cute import attention, scaled_dot_product_attention, automatic_sca
 ## Strict CuTe calls
 
 ```python
-attention(q, k, v, *, mask=None, causal=False, scale=None, center_keys=False)
+attention(q, k, v, *, mask=None, causal=False, scale=None, center_keys=False, cp_group=None)
 scaled_dot_product_attention(
     query, key, value, attn_mask=None, dropout_p=0.0,
     is_causal=False, scale=None, enable_gqa=False,
@@ -70,6 +70,52 @@ Forward and backward share the resulting `B × Q × ceil(K / 32)` int32 words
 and the 64 × 64 block classification. Empty blocks skip computation. A block
 with even one visible token still incurs attention work, so cost depends on
 the distribution of selected keys. Tiling Q bounds storage for long prefixes.
+
+## Context parallelism
+
+Pass an initialized NCCL process group to shard the sequence across GPUs.
+Each rank supplies local BHSD tensors in group-rank order and gets its local
+output and gradients back. Use the group for one sequence, which may be a
+subgroup of a larger data-parallel job. Omitting `cp_group` keeps the local API.
+
+```python
+import torch.distributed as dist
+from kohakufa_cute import attention, indexed_attention
+
+# One process per GPU, with the process group and local CUDA device already set.
+cp = dist.group.WORLD
+out = attention(q_local, k_local, v_local, causal=True, cp_group=cp)
+
+# For Qwen4, select groups with global indices for just the local query rows.
+out = indexed_attention(
+    q_local, k_local, v_local, groups_local, counts_local, positions,
+    group_size=4, cp_group=cp,
+)
+```
+
+- Use equal, nonempty shards with matching shapes, dtypes and options on every
+  rank. Pad to a multiple of the group size and mask padding. All members
+  must enter the same forward and backward collectives in the same order.
+- Apply rotary positions in global coordinates before calling attention.
+  Boolean masks broadcast to `[B, Hq, Q_local, K_global]`. With `causal=True`,
+  local Q and K lengths must match. The first query on rank 1 can attend to
+  every key on rank 0. Optional key centering is unavailable in this mode.
+- Indexed attention uses **global** selected group numbers, causal valid-token
+  counts and physical key positions. Each rank supplies `groups` and `counts`
+  for its local queries and the full `positions` map. Compute top-k over the
+  global candidates. Pass the local K/V tensors only once per layer.
+- K and V share one all-gather. The packed visibility path pairs early and late
+  query rows across mirror ranks, then restores output order. The K/V gradient
+  kernel writes unscaled FP32 partials into a single sequence-major buffer.
+  A sum reduce-scatter returns the owner's contributions before scaling dK
+  and rounding both gradients. There is no division by the process count.
+- The number of ranks can exceed the K/V head count. Each rank still needs
+  memory for global K/V, their FP32 gradient partials and the local visibility
+  mask. Model code owns sequence partitioning, index selection, recurrent
+  state, cross-shard n-grams and loss normalization.
+
+Run the distributed correctness tests from the repository root with
+`torchrun --standalone --nproc-per-node=4 -m unittest tests.test_context_parallel`.
 
 ## Automatic selection
 

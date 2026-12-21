@@ -47,6 +47,9 @@ out = automatic_scaled_dot_product_attention(q, k, v, is_causal=True)
 | `neighborhood_attention(...)` | Explicit experimental 2D/3D shifted-window attention, D64 |
 | `neighborhood_attention_3d(...)` | LTX layout adapter with per-axis window clipping, D64 |
 
+Both `attention` and `indexed_attention` accept a PyTorch process group for
+[context parallelism](docs/api.md#context-parallelism) across sequence shards.
+
 CuTe accepts FP16/BF16 BHSD tensors, head dimensions 1–512, GQA, boolean masks,
 and dense or causal visibility on SM80/86/89/90/100/103/120/121. It supports
 autograd, `torch.compile`, and CUDA graphs. Dropout, additive masks, FP32 inputs,

@@ -7,7 +7,7 @@ from math import isfinite, prod
 import torch
 from packaging.version import Version
 
-from . import _ops, fa4_sm80
+from . import _ops, context_parallel, fa4_sm80
 
 _CAPABILITIES = {(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)}
 _CENTERED_CAPABILITIES = {(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)}
@@ -103,14 +103,41 @@ def _center_keys(k):
     return (keys - keys.mean(dim=-2, keepdim=True)).to(k.dtype)
 
 
-def attention(q, k, v, *, mask=None, causal=False, scale=None, center_keys=False):
+def _attention_scale(dim, scale):
+    if scale is None:
+        return dim**-0.5
+    scale = float(scale)
+    limit = torch.finfo(torch.float32).max
+    if not -limit <= scale <= limit:
+        raise ValueError("Expected a finite FP32 attention scale.")
+    return scale
+
+
+def attention(q, k, v, *, mask=None, causal=False, scale=None, center_keys=False, cp_group=None):
     """Strict CUDA attention; Q/K/V have shape [B, H, S, D], with implicit GQA.
 
     ``center_keys`` subtracts the mean key per batch and K/V head in FP32 before
     rounding back to the input dtype. Softmax is invariant to this shared logit
     shift in exact arithmetic, including with masks. Autograd differentiates
     through the mean, projecting the key gradient back to the original keys.
+
+    With a distributed cp_group, each rank owns one equal sequence shard.
+    Masks address local queries and globally ordered keys.
     """
+    if cp_group is not None:
+        _validate(q, k, v, mask, 0.0, causal, True, combined_mask=True)
+        if center_keys:
+            raise ValueError("Context parallelism does not support center_keys.")
+        keys = k.shape[2] * cp_group.size()
+        if causal:
+            if q.shape[2] != k.shape[2]:
+                raise ValueError("Causal context parallelism requires equal local Q and K lengths.")
+            mask = context_parallel.causal_mask(q, keys, cp_group.rank() * k.shape[2], mask)
+        elif mask is None:
+            mask = torch.ones((), dtype=torch.bool, device=q.device)
+        width = (keys + 31) // 32 if mask.dtype == torch.int32 else keys
+        mask = mask.expand(*q.shape[:3], width)
+        return context_parallel.apply(q, k, v, mask, _attention_scale(q.shape[-1], scale), cp_group)
     if center_keys or torch.compiler.is_compiling() or _extension.cache_info().currsize == 0:
         _validate(q, k, v, mask, 0.0, causal, True, combined_mask=True)
     if center_keys:
@@ -125,13 +152,15 @@ def attention(q, k, v, *, mask=None, causal=False, scale=None, center_keys=False
     return _extension().attention(q, k, v, mask, scale, causal)
 
 
-def indexed_attention(q, k, v, groups, counts, positions, *, group_size=4, scale=None):
+def indexed_attention(q, k, v, groups, counts, positions, *, group_size=4, scale=None, cp_group=None):
     """Qwen4 grouped visibility for a BHSD query tile and its K/V prefix.
 
     groups[B,Q,T] indexes complete groups of valid tokens with -1 for unused
     slots. counts[B,Q] gives the causal token count, zero for padded queries.
     positions[B,K or longer] maps valid-token ranks to physical key positions.
     The unfinished group up to each query is visible outside the selection.
+    With cp_group, groups and counts are local rows in global token ranks,
+    positions is global, and K/V are equal sequence shards in group order.
     """
     _validate(q, k, v, None, 0, False, True)
     if type(group_size) is not int or group_size not in (1, 2, 4, 8):
@@ -139,20 +168,17 @@ def indexed_attention(q, k, v, groups, counts, positions, *, group_size=4, scale
     if any(t.dtype not in (torch.int32, torch.int64) or t.device != q.device for t in (groups, counts, positions)):
         raise ValueError("groups, counts and positions must be int32 or int64 on the Q/K/V device.")
     batch, heads, queries, dim = q.shape
-    keys = k.shape[2]
+    keys = k.shape[2] if cp_group is None else k.shape[2] * cp_group.size()
     if groups.ndim != 3 or groups.shape[:2] != (batch, queries) or counts.shape != (batch, queries):
         raise ValueError("Expected groups[B,Q,T] and counts[B,Q] for this query tile.")
     if positions.ndim != 2 or positions.shape[0] != batch or positions.shape[1] < keys:
         raise ValueError("positions must map at least K token ranks per batch.")
-    if scale is None:
-        scale = dim**-0.5
-    else:
-        scale = float(scale)
-        limit = torch.finfo(torch.float32).max
-        if not -limit <= scale <= limit:
-            raise ValueError("Expected a finite FP32 attention scale.")
+    scale = _attention_scale(dim, scale)
     words = _ops.pack_groups(groups, counts, positions, group_size, keys)
-    return _ops.forward(q, k, v, words.expand(batch, heads, queries, -1), scale, False)[0]
+    mask = words.expand(batch, heads, queries, -1)
+    if cp_group is not None:
+        return context_parallel.apply(q, k, v, mask, scale, cp_group)
+    return _ops.forward(q, k, v, mask, scale, False)[0]
 
 
 def neighborhood_attention(q, k, v, *, spatial_shape, window_size, scale=None):

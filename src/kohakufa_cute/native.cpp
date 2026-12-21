@@ -343,13 +343,23 @@ bool packed_statistics_workspace(const Tensor &q, const Tensor &k, bool masked, 
 }
 
 variable_list backward(Tensor q, Tensor k, Tensor v, Tensor mask, bool masked, Tensor maximum, Tensor logsum, Tensor dout,
-                       Tensor blocks, const std::optional<Tensor> &out, double scale, bool causal) {
+                       Tensor blocks, const std::optional<Tensor> &out, double scale, bool causal, bool partial_kv = false) {
     c10::cuda::CUDAGuard guard(q.device());
     canonicalize_qkv(q, k, v);
     canonicalize_input(dout);
     if (!masked)
         mask = q;
-    auto dq = at::empty_like(q), dk = at::empty_like(k), dv = at::empty_like(v);
+    auto dq = at::empty_like(q);
+    Tensor partials, dk, dv;
+    if (partial_kv) {
+        // Sequence-major, so the owners can reduce-scatter K and V in one call.
+        partials = at::empty({k.size(2), 2, k.size(0), k.size(1), k.size(3)}, k.options().dtype(at::kFloat));
+        dk = partials.select(1, 0).permute({1, 2, 0, 3});
+        dv = partials.select(1, 1).permute({1, 2, 0, 3});
+    } else {
+        dk = at::empty_like(k);
+        dv = at::empty_like(v);
+    }
     auto delta = packed_statistics_workspace(q, k, masked, causal)
                      ? at::empty({maximum.size(0), maximum.size(1), 4 * maximum.size(2)}, maximum.options())
                      : at::empty_like(maximum);
@@ -358,6 +368,8 @@ variable_list backward(Tensor q, Tensor k, Tensor v, Tensor mask, bool masked, T
         blocks = blocks.expand({q.size(0), q.size(1), (q.size(2) + 63) / 64, (k.size(2) + 63) / 64});
     launch(true, {q, k, v, mask, out.value_or(dq), maximum, logsum, dout, delta, dq, dk, dv, blocks, base}, scale, causal,
            masked);
+    if (partial_kv)
+        return {dq, partials};
     return {dq, dk, dv};
 }
 
@@ -1043,6 +1055,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
                               Tensor dout, Tensor blocks, std::optional<Tensor> out, double scale, bool causal) {
         py::gil_scoped_release release;
         return backward(q, k, v, mask.value_or(q), mask.has_value(), maximum, logsum, dout, blocks, out, scale, causal);
+    });
+    module.def("context_backward", [](Tensor q, Tensor k, Tensor v, Tensor mask, Tensor maximum, Tensor logsum,
+                                      Tensor dout, Tensor blocks, Tensor out, double scale) {
+        py::gil_scoped_release release;
+        return backward(q, k, v, mask, true, maximum, logsum, dout, blocks, out, scale, false, true);
     });
     module.def("neighborhood_forward", [](Tensor q, Tensor k, Tensor v, Tensor mask, Tensor blocks,
                                           const std::vector<int64_t> &spatial,

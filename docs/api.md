@@ -71,6 +71,40 @@ and the 64 × 64 block classification. Empty blocks skip computation. A block
 with even one visible token still incurs attention work, so cost depends on
 the distribution of selected keys. Tiling Q bounds storage for long prefixes.
 
+## Qwen4 training primitives
+
+The `kohakufa_cute.qwen4` module provides explicit CUDA calls with first-order
+autograd for Gated DeltaNet (GDN) and per-layer embeddings (PLE). Importing the
+module leaves attention selection and the Transformers model unchanged.
+
+```python
+from kohakufa_cute.qwen4 import causal_conv1d_silu, gdn_l2_norm, gdn_solve, ple_rms_norm
+
+# GDN, after exchanging sequence shards for local heads if using CP
+mixed = causal_conv1d_silu(mixed, conv.weight.squeeze(1))
+q = gdn_l2_norm(q.float()) * (128 ** -0.5)
+k = gdn_l2_norm(k.float())
+values = gdn_solve(system, values)
+read = gdn_solve(system, damped)
+
+# PLE, after reconstructing the preceding token window
+normalized = ple_rms_norm(gated_value, norm_conv.weight)
+out = gated_value + causal_conv1d_silu(normalized, short_conv.weight.squeeze(1), dilation=3)
+```
+
+| Operation | Input contract and arithmetic |
+| --- | --- |
+| `causal_conv1d_silu` | Token-major `[B,T,C]` BF16 or FP32 input, bias-free BF16 weights `[C,4]`, dilation 1 or 3. Cast input to BF16, accumulate taps in FP32 and round to BF16 before SiLU. Round the SiLU result and its input gradient to BF16. Return the original input dtype. |
+| `gdn_l2_norm` | FP32 `[...,128]`. Divide by `sqrt(sum(x²) + 1e-6)`. Apply query scaling separately. |
+| `gdn_solve` | Matching FP32 batches of `[...,64,64]` and `[...,64,128]`. The coefficient matrix is `I + tril(system, -1)`. Its stored diagonal and upper triangle are ignored. Backward solves the transposed system. |
+| `ple_rms_norm` | BF16 or FP32 `[...,C]` with BF16 weights `[C]`. Normalize each 2048-channel group in FP32 with epsilon 1e-6, multiply by `1 + weight`, then restore input dtype. |
+
+The caller owns padding, sequence exchange, masking, gate computation and
+recurrent state. GDN needs each local head's full token order. PLE needs nine
+preceding convolution inputs plus two tokens of n-gram history. Applying the
+convolution directly to disjoint token shards introduces false sequence starts.
+See [layer measurements](../results/qwen4-layers.md) for CP and compilation checks.
+
 ## Context parallelism
 
 Pass an initialized NCCL process group to shard the sequence across GPUs.

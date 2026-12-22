@@ -42,6 +42,7 @@ out = automatic_scaled_dot_product_attention(q, k, v, is_causal=True)
 | --- | --- |
 | `attention(...)` | Strict CuTe, implicit GQA, optional key centering |
 | [`indexed_attention(...)`](docs/api.md#indexed-attention) | Qwen4 packed visibility and implicit GQA, [GPU measurements](results/indexed-attention.md) |
+| [`kohakufa_cute.qwen4`](docs/api.md#qwen4-training-primitives) | GDN and PLE training operations, [H100 and L40S measurements](results/qwen4-layers.md) |
 | `scaled_dot_product_attention(...)` | Strict CuTe with SDPA arguments |
 | `automatic_scaled_dot_product_attention(...)` | CuTe for supported calls; native SDPA otherwise |
 | `neighborhood_attention(...)` | Explicit experimental 2D/3D shifted-window attention, D64 |

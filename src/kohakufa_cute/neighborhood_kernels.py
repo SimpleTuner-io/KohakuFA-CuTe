@@ -8,6 +8,7 @@ import torch
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
 from .kernels import Attention, JointBackward, copy_vector, descriptor
+from .neighborhood_cache import load_or_compile
 from .neighborhood_forward_precision import residual_product
 from .neighborhood_geometry import (
     full_row_tile_bounds,
@@ -308,8 +309,8 @@ def _compile(
         for dtype, shape, stride, alignment in descriptors
     ]
     vector = copy_vector(tuple(descriptors[i] for i in (0, 1, 2, 4, 7, 9, 10, 11)))
+    selected = volume_schedule
     if mode == "forward":
-        selected = volume_schedule
         if len(spatial) == 3 and selected is None:
             name, capability, sm_count = _device_schedule_metadata(device)
             selected = default_volume_schedule(
@@ -363,7 +364,23 @@ def _compile(
             program.query.baseline_precision = False
             program.query.experiment_weighted_dq = True
             program.query.experiment_normalized_mean = precision != "legacy_weighted"
-    with torch.cuda.device(device):
+    # Specialize on the actual schedule and all 14 operand descriptors. CUDA
+    # ordinals, pointers, scale and the current stream are process-local inputs.
+    signature = (
+        _device_schedule_metadata(device),
+        mode,
+        spatial,
+        window,
+        descriptors,
+        columns,
+        exact_contiguous,
+        precision,
+        key_statistics,
+        selected,
+        volume_precision,
+    )
+
+    def compile_kernel():
         return cute.compile(
             program,
             *arguments,
@@ -371,6 +388,9 @@ def _compile(
             make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
+
+    with torch.cuda.device(device):
+        return load_or_compile(signature, compile_kernel, cute.runtime.load_module)
 
 
 def compile_for_tensors(mode, tensors, spatial, window):

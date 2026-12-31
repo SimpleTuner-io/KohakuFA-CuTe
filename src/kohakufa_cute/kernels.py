@@ -3131,6 +3131,11 @@ def _compile_kernel(
                     and configuration == (32, 256, 8, False, False, False, False)
                 ),
             )
+    if capability == (9, 0) and isinstance(program, (Attention, JointBackward)):
+        from . import h100_image
+
+        if h100_image.eligible(device, mode, causal, masked, layouts, configuration, kv_configuration, vector, base_vector):
+            program = ImageTiles(program, h100_image.complete_tiles(program, mode))
     if isinstance(program, (Attention, JointBackward)) and _rtx4090_tuning(
         device, mode, masked, layouts, configuration, kv_configuration, vector
     ):
@@ -3287,6 +3292,22 @@ class OutputDelta:
             value = quad_sum(value)
             if tid % 4 == 0 and tile * 16 + row < out.shape[2]:
                 delta[batch, head, tile * 16 + row] = value
+
+
+class ImageTiles:
+    """Check both lengths on every launch, including native cache hits."""
+
+    def __init__(self, fallback, complete):
+        self.fallback, self.complete = fallback, complete
+
+    @cute.jit
+    def __call__(
+        self, q, k, v, mask, out, maximum, logsum, dout, delta, dq, dk, dv, blocks, base, scale, stream: cuda.CUstream
+    ):
+        if q.shape[2] == 4096 and k.shape[2] == 4096:
+            self.complete(q, k, v, mask, out, maximum, logsum, dout, delta, dq, dk, dv, blocks, base, scale, stream)
+        else:
+            self.fallback(q, k, v, mask, out, maximum, logsum, dout, delta, dq, dk, dv, blocks, base, scale, stream)
 
 
 class JointBackward:

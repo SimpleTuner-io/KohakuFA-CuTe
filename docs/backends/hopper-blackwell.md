@@ -4,6 +4,18 @@ The standard attention APIs support SM90 (H100), SM100 (B200), and SM103 (B300)
 under [the default precision contract](../precision.md). Generic support and
 focused tuned qualification have different scope.
 
+## H100 SXM image attention
+
+On a full 132-SM H100 80GB HBM3, ordinary attention automatically selects
+complete 64 × 64 tiles for aligned BF16 self-attention at 24 heads, 4,096
+image tokens and head width 64, in batches of 1, 4, 8, 16 or 32. Both
+sequence lengths are checked on every launch. Other lengths, causal and
+masked calls, grouped queries and other devices retain their existing paths.
+
+The dK/dV kernel shares three FP32 statistics across the keys in each tile.
+See the [HDiT+ measurements](../../results/hdit-attention.md) for full-model
+timings, precision checks and the scope of the comparison.
+
 ## H100 PCIe and B300
 
 The [H100 PCIe report](../../results/h100.json) and [B300 report](../../results/b300.json)

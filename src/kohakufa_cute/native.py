@@ -62,8 +62,11 @@ def compile_neighborhood(tensors, spatial, window):
     from .neighborhood_kernels import compile_for_tensors
 
     function = compile_for_tensors("forward", tensors, tuple(spatial), tuple(window))
+    # CuTe returns a bare TVM FFI function when loading an exported object.
+    if not isinstance(function, tvm_ffi.Function):
+        function = function.__tvm_ffi_object__()
     name = f"kohakufa_cute.native.{next(_names)}"
-    tvm_ffi.register_global_func(name, function.__tvm_ffi_object__())
+    tvm_ffi.register_global_func(name, function)
     return name
 
 

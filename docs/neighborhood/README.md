@@ -45,6 +45,34 @@ that attend each key, rather than applying the forward window around the key.
 The [implementation and initial qualification](reports/initial.md) describe the
 independent enumeration, tails, views and graph checks.
 
+## Local kernel cache
+
+On POSIX systems, the first call for a new specialization compiles and saves
+a [CuTe TVM FFI object](https://docs.nvidia.com/cutlass/4.8.1/media/docs/pythonDSL/cute_dsl_general/compile_with_tvm_ffi.html#exporting-compiled-module).
+Later processes can load it directly. This covers 2D and 3D forward and backward,
+including the native 3D forward launcher. Warm calls use the existing in-memory
+caches. The C++ extension build and ordinary attention are unchanged.
+
+The default directory is `$XDG_CACHE_HOME/kohakufa_cute/neighborhood`, falling
+back to `$HOME/.cache/kohakufa_cute/neighborhood`. Set
+`KOHAKUFA_NEIGHBORHOOD_CACHE_DIR` before starting Python to choose a dedicated
+local directory. Set it to an empty string to disable disk reads and writes.
+
+Use a trusted directory owned by your account. The objects contain executable
+code. The cache rejects symlinks at the cache root and entry, foreign owners
+and directories writable by other users. Workers lock each specialization
+separately. Incomplete or damaged objects fail the checksum check and are
+rebuilt. If storage, export or loading fails, the normal compiler path remains
+available. Compilation and execution errors still propagate. Enable debug
+logging for `kohakufa_cute.neighborhood_cache` to inspect saves and loads.
+
+Keys include the geometry, window, operand dtypes, shapes, strides and alignment,
+selected schedule and arithmetic, GPU properties, kernel sources, runtime
+versions and CuTe settings. Tensor data, addresses, scale and the active stream
+are supplied on every call. Compiler dump requests and CuTe's no-cache flags
+bypass disk reuse. Old entries have no automatic expiry. To reclaim space,
+remove the dedicated cache directory while workers are stopped.
+
 ## Default precision
 
 The public call enables normalized dQ and reconstructed dK corrections on
@@ -135,7 +163,7 @@ python -m benchmarks.neighborhood.benchmark --help
 python -m benchmarks.neighborhood.qualify --help
 python -m benchmarks.neighborhood.test_key_precision --help
 python -m unittest tests.test_neighborhood tests.test_neighborhood_precision \
-  tests.test_neighborhood_key_precision -v
+  tests.test_neighborhood_key_precision tests.test_neighborhood_cache -v
 ```
 
 [Benchmark tools](../../benchmarks/README.md) list current entry points.

@@ -34,7 +34,7 @@ family; absence of a per-module result is not proof that the source is unused.
 | --- | --- |
 | [Ampere](ampere/README.md) | A100/A40/RTX3090 schedules, host preparation and old/new selectors |
 | [Ada](ada/README.md) | L40S/RTX4090 short/medium shapes, host guards and schedules |
-| [Hopper](hopper/README.md) | Explicit H200 pipeline, persistent scheduling and initialization |
+| [Hopper](hopper/README.md) | HDiT+ global image attention on H100 SXM and the explicit H200 pipeline, persistent scheduling and initialization studies |
 | [Blackwell](blackwell/README.md) | B200/B300/RTX5090 pipelines, readout, code generation and negative controls |
 | [GB10](gb10/README.md) | Geometry, cache/metadata overhead, causal ordering and frozen selectors |
 | [Shared](shared/README.md) | Joint backward and captured application experiments |

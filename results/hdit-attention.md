@@ -1,12 +1,16 @@
 # HDiT+ global attention on H100 SXM
 
-On a 600 W H100 SXM, the optimized schedule reduced forward plus backward
-time by **26.9%** on a captured layer from a synthetic HDiT+ student. The
-student plus three teacher forwards took **4.85%** less time. The previous
-and optimized Kohaku schedules returned identical results. Both retain
-a [dQ accuracy limit](#captured-model-inputs) relative to ideal FP64.
+At 4,096 image tokens on a 600 W H100 SXM, the optimized schedule reduced
+forward plus backward time by **26.9%** on a captured layer from a
+synthetic HDiT+ student. The student plus three teacher forwards took
+**4.85%** less time. The two Kohaku schedules returned identical results.
+Both exceed the [ideal FP64 dQ limit](#captured-model-inputs) on this layer.
 
-## Captured global image attention
+The [bucketed image study](#bucketed-image-sizes) covers other lengths.
+At 4,104 tokens the compiled workload took **4.91%** less time than the
+previous schedule and **2.55%** less than the Flash-global comparison.
+
+## Captured global image attention at 4,096 tokens
 
 The compiled student supplied the complete BF16 inputs from its first
 image attention backward. This includes Q and K after rotary embeddings,
@@ -174,12 +178,10 @@ optimized schedule keeps the original arithmetic and thresholds.
 ## Kernel evidence
 
 The [selector](../src/kohakufa_cute/h100_image.py) checks for a full H100
-SXM and the aligned, unmasked, noncausal BF16 schedule. The compiled
-host code checks that both lengths are 4,096 at every launch, including
-on cache hits. Only this branch skips redundant bounds checks. The
-dK/dV kernel stages the query maximum, log normalization and
-output-gradient dot product once per tile in shared memory. The fallback
-retains the previous machine code for other lengths.
+SXM and the aligned, unmasked, noncausal BF16 schedule. At 4,096 tokens
+all tiles are complete, so the kernel skips redundant bounds checks.
+The dK/dV kernel stages the query maximum, log normalization and
+output-gradient dot product once per tile in shared memory.
 
 Nsight Systems recorded one forward, one dQ and one dK/dV kernel for both
 eager execution and graph replay. Neither path added a GPU copy. Each kernel
@@ -203,6 +205,165 @@ problem also passed memcheck, racecheck, synccheck and initcheck.
 GPU tests covered cache reuse across both tails, signed and zero scales,
 changed graph inputs, masks, GQA and the existing directed precision cases.
 
+## Bucketed image sizes
+
+This follow-up used a separate full 600 W H100 SXM with the same software
+versions. Each comparison uses one process on one GPU. Compare schedules
+within a run, as clocks and power limiting can vary across machines.
+
+A 4 × 4 patch projection and a 2 × 2 merge give one coarse token per
+8 × 8 pixels. For example, 456 × 576 produces 57 × 72 = 4,104 tokens.
+The compiled host checks both lengths at every launch, even if a cached
+program first ran on a different size. Equal lengths from 192 through
+4,224 cover 3 to 66 tiles per axis. Multiples of 64 use the complete
+schedule. All other eligible lengths keep memory bounds on partial tiles.
+
+Forward checks individual keys only in the final, incomplete tile.
+The dQ kernel also excludes padded keys. Padded output rows are discarded.
+In dK/dV, the last tile stages positive infinity for missing queries'
+log normalization, with zero maximum and zero output-gradient dot product.
+This gives zero probability even at zero scale. It also keeps per-element
+query bounds checks out of the dK/dV loop. No input padding or extra
+device launch is required.
+
+### Captured layer at 4,104 tokens
+
+The compiled student supplied the full B32 rotary layer with contiguous
+Q, K and dO, and V strides (6303744, 64, 1536, 1). Each CUDA graph window
+ran three pairs. All six backend orderings ran twice after warmup.
+
+| Schedule | Forward, ms | Backward, ms | Joint, ms | Joint MAD, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Previous Kohaku | 14.899 | 60.085 | 74.830 | 1.352 |
+| Partial tiles | 14.646 | 41.225 | 55.860 | 1.153 |
+| PyTorch Flash | 15.501 | 48.980 | 64.421 | 1.134 |
+
+Partial tiles reduced joint time by **25.35%** versus previous Kohaku
+and **13.29%** versus Flash. They won all 12 paired rounds against each.
+The two Kohaku schedules returned identical O, dQ, dK and dV and saved
+identical maxima, log normalization and output-gradient dot products.
+
+As at 4,096, **all 768 dQ comparisons exceeded the 1% limit against ideal
+FP64** for both Kohaku schedules and Flash. The maximum was 3.231% for
+Kohaku and 3.214% for Flash. Replacing only the ideal O with the rounded
+BF16 output in the dot product accounts for up to 3.222%. Against the
+rounded reference the maximum dQ error was 0.167%. Every other component
+passed independently against both references for Kohaku.
+
+### Compiled model at 4,104 tokens
+
+The student and teacher used the same setup as the 4,096-token study
+with 456 × 576 images and pixel sizes 2, 4, 8 and 2. Eight warmed rounds
+put each of the four backends in each position twice. The first candidate
+checked key bounds on every tile. The final version moves those checks
+to the last tile in forward. Times are seconds. The previous schedule is
+the generic path used at this length before the extension.
+
+| Global backend | Forward | Backward | Student | Teacher ×3 | Combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous Kohaku | 2.079 | 7.289 | 9.368 | 5.892 | 15.260 |
+| First candidate | 2.065 | 6.751 | 8.816 | 5.851 | 14.667 |
+| Partial tiles | 2.032 | 6.714 | 8.746 | 5.764 | 14.511 |
+| PyTorch Flash | 2.052 | 7.001 | 9.052 | 5.838 | 14.891 |
+
+Combined time fell in all eight paired rounds against each control.
+The reduction ranged from 4.71% to 5.15% versus previous Kohaku and
+2.38% to 2.84% versus Flash. Limiting forward checks to the last tile
+reduced combined time by 1.07% relative to the first candidate.
+The three Kohaku runs matched on both student outputs, all 432 parameter
+gradients and all three teacher outputs. Each peaked at 36.22 GiB.
+
+The separate student trace counted 32 image forwards, 32 checkpoint
+replays and 32 backwards. The summed dK/dV time fell from 1,439 to
+767 ms and dQ from 663 to 615 ms. The static inner loop retained
+16 HGMMA instructions per 64 queries. It replaced 96 global loads
+with three asynchronous copies and shared reads. Hardware counters
+were unavailable.
+
+For the partial-tile dK/dV kernel, register use fell from 211 to 165 per
+thread. Dynamic shared memory grew from 50,176 to 51,200 bytes. The CUDA
+driver reported a limit of three resident blocks per SM, up from two.
+The dQ kernel used 126 registers per thread, down from 128, with the same
+four-block limit. Forward used 95 registers and had a five-block limit in
+both versions. These limits describe capacity. The compiled model,
+isolated layer and Nsight Systems runs used matching cubins.
+
+### Other compiled image sizes
+
+Each row compares the previous and optimized Kohaku schedules at a fixed
+image size. The runs used the same B32 student and three teacher forwards
+as above. We alternated the two schedules after warmup. The last column
+counts rounds in which the optimized student plus teacher group finished
+sooner. Times add the two phase medians. Pixel sizes repeat across the
+batch. The 4,070-token case uses a single pixel size.
+
+| H × W | Tokens | Pixel sizes | Previous, s | Image, s | Reduction | Paired wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 368 × 720 | 4,140 | 2, 4, 8, 16 | 15.5021 | 14.8298 | 4.34% | 6/6 |
+| 480 × 544 | 4,080 | 2, 4, 8, 16 | 15.0777 | 14.3436 | 4.87% | 6/6 |
+| 440 × 592 | 4,070 | 1 | 15.1328 | 14.4301 | 4.64% | 4/4 |
+| 416 × 624 | 4,056 | 2, 4, 8, 16 | 15.0348 | 14.3282 | 4.70% | 6/6 |
+| 256 × 256 | 1,024 | 2, 4, 8, 16 | 3.0343 | 2.9999 | 1.13% | 6/6 |
+| 224 × 288 | 1,008 | 2, 4, 8, 16 | 2.9887 | 2.9554 | 1.12% | 6/6 |
+| 128 × 128 | 256 | 2, 4, 8, 16 | 0.8245 | 0.8210 | 0.42% | 4/6 |
+| 112 × 144 | 252 | 2, 4, 8, 16 | 0.8290 | 0.8259 | 0.37% | 5/6 |
+
+Across the five new lengths above 4,000, including 4,104, the compiled
+workload took **4.34% to 4.91%** less time and won all 30 paired rounds.
+At 1,008 and 1,024 tokens the reduction was about 1.1%. At 252 and 256
+tokens the change was under 0.5% and varied in sign across rounds.
+Each of the nine comparisons matched both student outputs, all 432
+parameter gradients and all three teacher outputs exactly. The traces
+confirmed the expected kernels for forward, replay and backward.
+
+### Random inputs and dispatch boundaries
+
+The B32 rotary benchmark used nine warmed, rotating graph windows per
+backend and length. Joint times include forward, backward and preparation.
+The generic control disables the image selector even at 4,096. The
+complete-tile and fallback device code matched the original build exactly.
+
+| Tokens | Generic, ms | Image, ms | Flash, ms | Reduction vs generic |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 0.492 | 0.345 | 0.510 | 29.9% |
+| 1,024 | 5.267 | 3.683 | 4.742 | 30.1% |
+| 4,056 | 73.871 | 51.726 | 65.296 | 30.0% |
+| 4,096 | 74.524 | 53.987 | 60.017 | 27.6% |
+| 4,104 | 75.397 | 55.638 | 65.642 | 26.2% |
+
+A separate B32 sweep of 16 lengths from 192 through 4,224 reduced joint
+time by 21.4% to 34.9%. Forward alone was 4.9% slower at 192 and 2.1%
+slower at 1,023. Every output and gradient in both sweeps matched the
+generic path exactly and passed the per-head FP64 and rounded checks.
+
+A separate B32 graph sweep included 58 lengths, five with complete tiles
+and 53 with partial tiles. Each of the six backend orders ran twice.
+At the 57 lengths other than 4,096, joint time fell by 21.0% to 28.8%
+relative to the generic control. Forward alone improved at 40 of 57
+lengths and regressed by up to 1.1%. A second timing window replayed
+two forwards, one backward and three more forwards on the same operands.
+This group took 12.1% to 17.6% less time at the 57 lengths. It measures
+attention alone. The 4,096-token path kept its original device code.
+
+At 252, 256, 1,008, 1,024, 4,080 and 4,104 tokens, a further 54 cases
+covered batches 1, 4, 8 and 16 with both layouts and batch 32 with
+all four inputs transposed. Each case used six alternating graph rounds.
+Joint time fell by 15.2% to 35.5% relative to the generic schedule.
+Four of these cases had slower forward medians, by up to 2.0%.
+All 58 rotary and 54 additional cases returned identical Kohaku outputs
+and gradients, with less than 0.33% error on every head against both
+references.
+
+A B1 sweep covered all 64 possible tile remainders near each end of the
+range and near 4,096. All 192 cases reproduced the generic results after
+changing graph inputs. Nsight Systems verified the complete, partial and
+fallback kernels on 72 warm cache hits, including unequal lengths.
+
+Compute Sanitizer memcheck passed at batch 1 for 4,095, 4,096, 4,097,
+4,104, 4,223 and 4,224 tokens. At 192, 193, 252, 255 and 256 tokens,
+memcheck, racecheck, synccheck and initcheck passed with all results
+matching a separately run generic control.
+
 ## Reproduction
 
 Reproduce the random-input matrix with the [Hopper benchmark instructions](../benchmarks/experiments/hopper/README.md#hdit-global-image-attention-on-h100-sxm)
@@ -212,7 +373,7 @@ CuTe DSL 4.8.1 and TVM FFI 0.1.15.post0.
 Each comparison ran in one process on one GPU. The clocks varied under
 sustained load. Compare timings within each workload on this host.
 
-The measured kernel and selector build on revision
+The original 4,096-token kernel and selector build on revision
 `187c95ebd7a1f26963e61abb0f663efc910c8a52`. The following digests identify the
 standalone sources and the model used in the separate application run.
 
@@ -221,3 +382,12 @@ standalone sources and the model used in the separate application run.
 | [Kernel](../src/kohakufa_cute/kernels.py) | `0cdb1de7a895494e3645f58f7f0df6c72186a61d298a68fb6809153688834f09` |
 | [Selector](../src/kohakufa_cute/h100_image.py) | `36ea8397bbc484e72bd39d4af496d01fa51e77feea9cae2ec050c813e84b7ced` |
 | Model transformer | `157892c970e90f2ee1f5bbab55a5fa6143aef90208c0247130f0c208a996860e` |
+
+The bucketed follow-up builds on `ab2987433ede45dc2b1eda0747e0d7ba1d215243`.
+The model transformer and runtime versions were unchanged.
+
+| Source | SHA-256 |
+| --- | --- |
+| [Kernel](../src/kohakufa_cute/kernels.py) | `f4aff6489f2421c44f7c1d9aad3772b9c64178b2d883698375d08e7bfd8df2e4` |
+| [Selector](../src/kohakufa_cute/h100_image.py) | `02ef1f52c319a7cc5561876336bcf5cc09a3911249dbd1d87269201fbe4f11b7` |
+| [Benchmark](../benchmarks/experiments/hopper/hdit_global.py) | `3f814a63612b91b7a5aa0eeab98457f0dd59defaffae62f572fcfd01490a73df` |

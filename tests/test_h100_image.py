@@ -69,13 +69,20 @@ class ImagePolicyTests(unittest.TestCase):
 
     def test_specialization_does_not_modify_fallback(self):
         def owner():
-            return SimpleNamespace(full_visibility=False, full_copies=False, stage_statistics=False)
+            return SimpleNamespace(full_visibility=False, full_copies=False, stage_statistics=False, image_tail=False)
 
         generic = SimpleNamespace(query=owner(), keyvalue=owner())
         tuned = h100_image.complete_tiles(generic, "backward")
         self.assertTrue(tuned.query.full_visibility and tuned.keyvalue.full_copies)
         self.assertTrue(tuned.keyvalue.stage_statistics)
         self.assertFalse(tuned.query.stage_statistics)
+        partial = h100_image.partial_tiles(generic, "backward")
+        for candidate in (partial.query, partial.keyvalue, h100_image.partial_tiles(owner(), "forward")):
+            self.assertTrue(candidate.image_tail)
+            self.assertFalse(candidate.full_copies or candidate.full_visibility)
+        self.assertTrue(partial.keyvalue.stage_statistics)
+        self.assertFalse(partial.query.stage_statistics)
+        self.assertFalse(generic.query.image_tail or generic.keyvalue.image_tail or tuned.query.image_tail)
         self.assertFalse(generic.keyvalue.stage_statistics or generic.query.full_visibility or generic.keyvalue.full_copies)
 
 
@@ -91,6 +98,13 @@ class ImageBenchmarkTests(unittest.TestCase):
                 self.assertEqual(q.stride(), k.stride())
                 self.assertEqual(v.stride(), (6291456, 64, 1536, 1))
                 self.assertEqual(dout.stride(), q.stride())
+
+    def test_rectangular_image_projection_strides(self):
+        (q, k, v), dout = operands(32, "rotary", "meta", 57 * 72)
+        self.assertEqual(q.shape, (32, 24, 4104, 64))
+        self.assertEqual(q.stride(), k.stride())
+        self.assertEqual(q.stride(), dout.stride())
+        self.assertEqual(v.stride(), (4104 * 1536, 64, 1536, 1))
 
     def test_reference_checks_each_gradient_on_the_last_head(self):
         generator = torch.Generator().manual_seed(91)
@@ -146,19 +160,27 @@ class ImageAttentionTests(unittest.TestCase):
         return (out.detach(), *torch.autograd.grad(out, inputs, dout))
 
     def test_full_and_partial_tiles_reuse_native_programs_in_both_directions(self):
-        # Both lengths are symbolic in the same native program. Reusing a full
-        # kernel for either tail can access rows outside its allocation.
+        # The native cache separates lengths below 1024. Each class must
+        # handle complete tiles, partial tiles and other shapes in any order.
         cases = [
             ((4096, 4096), 0.125),
             ((4095, 4096), -0.125),
             ((4096, 4097), 0.25),
             ((4096, 4096), -0.125),
             ((4096, 4096), 0.0),
+            ((4104, 4104), 0.125),
+            ((4095, 4095), -0.125),
+            ((193, 193), 0.0),
+            ((191, 191), 0.125),
+            ((192, 192), 0.125),
+            ((1024, 1024), 0.125),
+            ((4224, 4224), 0.125),
+            ((4225, 4225), 0.125),
         ]
         tensors = [(self.inputs(*shape), scale) for shape, scale in cases]
         with patch.object(h100_image, "eligible", return_value=False):
             control = [self.run_attention(*case) for case in tensors]
-        for indices in ((0, 1, 2, 3, 4), (1, 2, 3, 4, 0)):
+        for indices in (range(len(tensors)), reversed(range(len(tensors)))):
             self.reset()
             with patch.object(h100_image, "complete_tiles", wraps=h100_image.complete_tiles) as select:
                 for i in indices:
@@ -166,16 +188,78 @@ class ImageAttentionTests(unittest.TestCase):
                     for got, expected in zip(actual, control[i]):
                         torch.testing.assert_close(got, expected, atol=0, rtol=0)
                 self.assertCountEqual([call.args[1] for call in select.call_args_list], ["forward", "backward"])
-                self.assertEqual(self.extension.cache_size(), 2)
+                self.assertEqual(self.extension.cache_size(), 4)
+
+    def test_cached_launches_distinguish_complete_partial_and_fallback(self):
+        from benchmarks.profiling.profile_attention import launch_report
+
+        # All three schedules agree numerically. Check the launched programs
+        # too, without depending on the compiler's spelling of kernel names.
+        cases = (
+            (4096, 4096, "complete"),
+            (4104, 4104, "partial"),
+            (4104, 4096, "fallback"),
+            (4096, 4104, "fallback"),
+            (191, 191, "fallback"),
+            (192, 192, "complete"),
+            (193, 193, "partial"),
+            (4223, 4223, "partial"),
+            (4224, 4224, "complete"),
+            (4225, 4225, "fallback"),
+        )
+        inputs = [self.inputs(q, k) for q, k, _ in cases]
+        for data in inputs:
+            self.run_attention(data, 0.125)
+        torch.cuda.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        ) as profile:
+            for data in inputs:
+                self.run_attention(data, 0.125)
+            torch.cuda.synchronize()
+        launches = launch_report(profile.events(), len(cases))["launches"]
+        self.assertEqual(len(launches), 3 * len(cases))  # forward, dQ, dK/dV
+        programs = {}
+        for i, (q, k, expected) in enumerate(cases):
+            names = tuple(row["name"] for row in launches[3 * i : 3 * i + 3])
+            self.assertEqual(programs.setdefault(expected, names), names, (q, k))
+        self.assertEqual(len(set(programs.values())), 3)
+
+    def test_partial_tiles_use_only_the_valid_tokens(self):
+        # Giving padded keys probability mass changes the valid dV rows under
+        # uniform attention. Strided backing storage beyond the end is poisoned.
+        for n, scale in ((193, 0.0), (252, -0.125), (1008, 0.125), (4095, 0.0), (4104, 0.125)):
+            with self.subTest(length=n, scale=scale):
+                data = self.inputs(n + 64, n + 64)
+                for tensor in data:
+                    tensor[:, :, n:] = torch.nan
+                inputs = tuple(x[:, :, :n] for x in data)
+                result = self.run_attention(inputs, scale)
+                for value in result:
+                    self.assertTrue(torch.isfinite(value).all())
+                # Limit the FP64 allocation to a head adjacent to the poisoned rows.
+                reference = rounded_reference(
+                    [x[:, -1:] for x in inputs[:3]], inputs[3][:, -1:], output=result[0][:, -1:], scale=scale
+                )
+                result = tuple(x[:, -1:] for x in result)
+                for got, expected in zip(result, reference, strict=True):
+                    error = metrics(got, expected)
+                    self.assertTrue(error["finite"])
+                    if error["reference_norm"]:
+                        self.assertLess(error["relative_error"], 0.01)
+                    else:
+                        self.assertEqual(error["max_absolute_error"], 0)
 
     def test_sharp_signed_scale_preserves_rounded_key_cancellation(self):
         from tests.test_key_precision import key_cancellation
 
         (q, k, v), dout = key_cancellation(64, torch.bfloat16, "cuda", heads=24, square=True)
-        for sign in (1, -1):
-            with self.subTest(sign=sign):
+        # At 1,031 keys, every valid scaled logit is negative. One unmasked
+        # zero-filled key would dominate the softmax. The extra queries have zero dO.
+        for length, sign in ((4096, 1), (4096, -1), (1031, 1), (1031, -1)):
+            with self.subTest(length=length, sign=sign):
                 scale = sign * 0.125
-                tensors = (q * sign, k, v, dout)
+                tensors = tuple(t[:, :, :length] for t in (q * sign, k, v, dout))
                 self.reset()
                 with patch.object(h100_image, "eligible", return_value=False):
                     control = self.run_attention(tensors, scale)
@@ -187,7 +271,7 @@ class ImageAttentionTests(unittest.TestCase):
                 # The fixture repeats identical heads. Check the declared operand
                 # rounding separately from compatibility with the old schedule.
                 reference = rounded_reference(
-                    [x[:, :1] for x in tensors[:3]], dout[:, :1], output=actual[0][:, :1], scale=scale
+                    [x[:, :1] for x in tensors[:3]], tensors[3][:, :1], output=actual[0][:, :1], scale=scale
                 )
                 for got, expected in zip(actual, reference, strict=True):
                     error = metrics(got[:, :1], expected)
@@ -198,7 +282,12 @@ class ImageAttentionTests(unittest.TestCase):
                         self.assertEqual(error["max_absolute_error"], 0)
 
     def test_compiled_and_graph_replay_read_changed_operands(self):
-        data = self.inputs(4096, 4096)
+        for n in (4096, 4104):
+            with self.subTest(length=n):
+                self.check_replay(n)
+
+    def check_replay(self, n):
+        data = self.inputs(n, n)
         compiled = torch.compile(scaled_dot_product_attention, backend="aot_eager", fullgraph=True)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())

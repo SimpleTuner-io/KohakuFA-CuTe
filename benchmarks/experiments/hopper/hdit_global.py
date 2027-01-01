@@ -17,9 +17,9 @@ from benchmarks.reference import fp64_reference, rounded_reference
 from kohakufa_cute import h100_image, scaled_dot_product_attention
 
 
-def operands(batch, layout, device):
+def operands(batch, layout, device, length=4096):
     def projection():
-        return torch.randn(batch, 4096, 24, 64, device=device, dtype=torch.bfloat16).transpose(1, 2)
+        return torch.randn(batch, length, 24, 64, device=device, dtype=torch.bfloat16).transpose(1, 2)
 
     q, k, v, dout = (projection() for _ in range(4))
     if layout == "rotary":
@@ -124,8 +124,8 @@ def check(inputs, dout, actual, output, flash=None):
     return maxima
 
 
-def run_case(batch, layout, repeats, output):
-    inputs, dout = operands(batch, layout, "cuda")
+def run_case(batch, layout, repeats, output, length=4096):
+    inputs, dout = operands(batch, layout, "cuda", length)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -160,6 +160,7 @@ def run_case(batch, layout, repeats, output):
     }
     return dict(
         batch=batch,
+        length=length,
         layout=layout,
         strides=[t.stride() for t in (*inputs, dout)],
         maximum_relative_error=errors,
@@ -184,11 +185,14 @@ def source_hashes():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", type=int, nargs="+", choices=(1, 4, 8, 16, 32), default=[32])
+    parser.add_argument("--length", type=int, nargs="+", default=[4096], help="Equal query and key lengths, 192 to 4224")
     parser.add_argument("--layout", nargs="+", choices=("rotary", "transposed"), default=["rotary", "transposed"])
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source-revision", required=True)
     args = parser.parse_args()
+    if any(not 192 <= n <= 4224 for n in args.length):
+        parser.error("Use image sequence lengths from 192 through 4224.")
     if args.repeats < 3 or args.output.exists():
         parser.error("Use at least three repeats and a new output path.")
     if not re.fullmatch(r"[0-9a-f]{40}", args.source_revision):
@@ -217,11 +221,12 @@ def main():
         cases=[],
     )
     for batch in args.batch:
-        for layout in args.layout:
-            case = run_case(batch, layout, args.repeats, args.output)
-            results["cases"].append(case)
-            args.output.write_text(json.dumps(results, indent=2) + "\n")
-            print(batch, layout, case["median_ms"], case["maximum_relative_error"], flush=True)
+        for length in args.length:
+            for layout in args.layout:
+                case = run_case(batch, layout, args.repeats, args.output, length)
+                results["cases"].append(case)
+                args.output.write_text(json.dumps(results, indent=2) + "\n")
+                print(batch, length, layout, case["median_ms"], case["maximum_relative_error"], flush=True)
 
 
 if __name__ == "__main__":

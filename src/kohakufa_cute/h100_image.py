@@ -44,3 +44,14 @@ def complete_tiles(program, mode):
         # Stage them once per tile alongside the two WGMMA products.
         complete.keyvalue.stage_statistics = True
     return complete
+
+
+def partial_tiles(program, mode):
+    """Keep bounds on all memory accesses when the last tile is partial."""
+    partial = deepcopy(program)
+    owners = (partial,) if mode == "forward" else (partial.query, partial.keyvalue)
+    for owner in owners:
+        owner.image_tail = True
+    if mode == "backward":
+        partial.keyvalue.stage_statistics = True
+    return partial

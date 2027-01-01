@@ -6,13 +6,17 @@ Evidence links identify each study family, not a measured result for every helpe
 ## HDiT+ global image attention on H100 SXM
 
 [The image benchmark](hdit_global.py) compares the preceding schedule, the
-full-tile schedule and PyTorch Flash on identical BF16 tensors.
-The target is unmasked, noncausal self-attention at 24 heads, 4,096 tokens
-and head dimension 64. The rotary case uses contiguous Q, K and dO with V
-transposed from sequence-major projections. The other case transposes all
-four inputs. Neither case includes the projections or the rotary operation.
+image schedule and PyTorch Flash on identical BF16 tensors.
+The target is unmasked, noncausal self-attention with 24 heads of width 64.
+Use `--length` for one or more coarse token counts. The default is 4,096.
+The rotary case uses contiguous Q, K and dO with V transposed from
+sequence-major projections. The other case transposes all four inputs.
+Neither case includes the projections or the rotary operation.
 
 ```sh
+python3 -m benchmarks.experiments.hopper.hdit_global \
+  --source-revision "$(git rev-parse HEAD)" --output ../hdit-buckets.json \
+  --batch 32 --length 4104 4056 1024 256 4096 --layout rotary --repeats 9
 python3 -m benchmarks.experiments.hopper.hdit_global \
   --source-revision "$(git rev-parse HEAD)" --output ../hdit-global.json \
   --batch 32 --layout rotary transposed --repeats 9
@@ -21,15 +25,17 @@ python3 -m benchmarks.experiments.hopper.hdit_global \
   --batch 1 4 8 16 --layout rotary transposed --repeats 7
 ```
 
-The full-tile schedule runs automatically on a full 132-SM H100 SXM
-at batch 1, 4, 8, 16 or 32 with aligned inputs. Both sequence lengths
-are checked on every launch. Text masks, neighborhood attention and
-other shapes keep their usual paths. The benchmark disables this schedule
-when capturing the preceding implementation.
+The image schedule runs automatically on a full 132-SM H100 SXM with
+aligned inputs at batch 1, 4, 8, 16 or 32. Both sequence lengths must
+match and fall between 192 and 4,224 inclusive. The host checks those
+conditions on every launch. The benchmark disables the image selector
+for its `previous` control, including at 4,096.
 
-The complete tile skips redundant visibility and copy checks and stages each
+Complete 64 × 64 tiles skip redundant visibility and copy checks. Partial
+tiles preserve memory bounds, exclude padded keys in forward and dQ,
+and give padded queries zero probability in dK/dV. Both paths stage each
 query's maximum, log normalization and FP32 output-gradient dot product
-once per key tile. It retains [the standard operand conversions](../../../docs/precision.md)
+once per key tile. They retain [the standard operand conversions](../../../docs/precision.md)
 and separate dQ and dK/dV owners.
 
 The report contains rotated, warmed CUDA graph samples of forward and

@@ -23,7 +23,7 @@ were run during this cleanup.
 | RTX 5090 | 60-case grid plus current D64/D128/D256 studies | [Pinned automatic schedules](../docs/backends/rtx5090.md) | [rtx5090.json](rtx5090.json) |
 | L40S | 60-case grid plus current short/long/medium training | [Pinned automatic schedules](../docs/backends/l40s.md) | [l40s.json](l40s.json) |
 | GB10 | Current shared/native comparisons and NoGrad; historical full-width F/F+B grid | [Opt-in and default scopes](../docs/backends/gb10.md) | [gb10.json](gb10.json) |
-| H100 | Current 114-SM PCIe grid; historical SXM and captured inputs | [Native path](../docs/backends/hopper-blackwell.md) | [h100.json](h100.json) |
+| H100 | 114-SM PCIe grid, [SXM text cross-attention](hdit-text.md) and historical captures | [Native path](../docs/backends/hopper-blackwell.md) | [h100.json](h100.json) |
 | H200 | D64/D128 FP16/BF16 versus FA3; experimental | [Explicit entry and unresolved initcheck](../docs/experimental/h200.md) | [h200.json](h200.json) |
 | B200 | Current BF16 D512; historical D64–D512 FP16/BF16 | [Bounded wide backward](../docs/backends/hopper-blackwell.md#b200-wide-backward) | [b200.json](b200.json) |
 | B300 | Current BF16 grid; historical FP16/BF16 and separate MIG comparisons | [Native path](../docs/backends/hopper-blackwell.md) | [b300.json](b300.json) |

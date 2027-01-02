@@ -16,6 +16,27 @@ These grids include both SDPA wins and losses. Smaller-head native calls often
 favor SDPA; B300 D512 joint calls strongly favor CuTe in the measured grid.
 Earlier H100 SXM and B300 MIG results do not substitute for these devices.
 
+## H100 SXM text cross-attention
+
+A full 132-SM H100 80 GB HBM3 can skip hidden 64-key tiles for the HDiT+
+text shapes. Use ordinary noncausal BF16 attention with aligned Q, K and V,
+head dimension 64, equal head counts and a boolean key mask shared across
+queries and heads. The key stride of the mask must be one. Supported batch
+sizes are 1, 4, 8, 16 and 32.
+
+| Heads | Image queries | Text slots |
+| ---: | ---: | ---: |
+| 24 | 192–4,224 | 768 |
+| 6 | 768–16,896 | 768 |
+
+The cached launch checks both lengths every time. Other lengths keep the
+previous masked schedule. Arbitrary holes and all-hidden prompts work
+directly. For layers that share text, the optional
+[`compact_text_context` helper](../../src/kohakufa_cute/h100_text.py)
+groups visible keys once before projection. Use it after positional
+operations and null-token substitution. See the
+[usage example and measurements](../../results/hdit-text.md).
+
 ## B200 wide backward
 
 The [B200 report](../../results/b200.json) covers BF16 D512 self-attention,
